@@ -316,7 +316,8 @@ def summarise_clustering(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def cluster_records(result: PipelineResult, event: str) -> list[dict[str, Any]]:
     """One record per cluster with >= 2 claims: its members, scored-pair probs and proxies."""
     by_cluster: dict[int, list[int]] = defaultdict(list)
-    for k, (i, _) in enumerate(result.pairs):
+    n_in = result.n_in_cluster if result.n_in_cluster is not None else len(result.pairs)
+    for k, (i, _) in enumerate(result.pairs[:n_in]):  # cross-cluster pairs belong to no cluster
         by_cluster[int(result.labels[i])].append(k)
     records = []
     for cid in sorted(int(c) for c in set(result.labels) if c >= 0):

@@ -25,8 +25,8 @@ CAVEATS = [
     "flagged pairs were false alarms.",
     "Two accounts can differ because the situation changed between them; time is not modelled.",
     "A claim made by a single account is neither supported nor contradicted by the others.",
-    "Only claims grouped into the same sub-topic are compared, and very large groups are sampled, "
-    "so some conflicts can be missed.",
+    "Claims are compared mainly within the same sub-topic, plus each claim's closest matches in "
+    "other sub-topics; very large groups are sampled, so some conflicts can be missed.",
     "Nothing here says which account is correct or assigns fault.",
 ]
 
@@ -37,7 +37,7 @@ def _view(claim: Claim) -> dict[str, str]:
 
 def build_findings(claims: Sequence[Claim], labels: np.ndarray, clusters: list[dict[str, Any]],
                    pairs: Sequence[tuple[int, int]], probs: np.ndarray, scorer: BaseScorer,
-                   cfg: dict) -> dict[str, Any]:
+                   cfg: dict, cross_cluster: dict[str, Any] | None = None) -> dict[str, Any]:
     """Summarise the pipeline output into corroborated / disputed / single-source statements.
 
     Works on the pairs the pipeline already scored. A claim is *contested* if it is in a pair
@@ -108,8 +108,27 @@ def build_findings(claims: Sequence[Claim], labels: np.ndarray, clusters: list[d
 
     single = [_view(claims[i]) for i in range(len(claims)) if i not in contested and i not in covered]
 
+    # conflicts between claims in different clusters, one entry per pair of topics
+    cross = cross_cluster or {}
+    by_topics: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for p in cross.get("contradicting_pairs", []):
+        by_topics[tuple(sorted((p["cluster_a"], p["cluster_b"])))].append(p)
+    for (ca, cb), items in by_topics.items():
+        top = max(items, key=lambda p: p["p_contradiction"])
+        disputed.append({
+            "cluster_id": None, "across_clusters": [ca, cb],
+            "topic": f"{top['topic_a']} / {top['topic_b']} (across topics)",
+            "n_accounts": len({p[side]["account_id"] for p in items for side in ("claim_a", "claim_b")}),
+            "n_contradicting_pairs": len(items), "n_pairs_scored": None,
+            "disagreement_score": top["p_contradiction"],
+            "example": {"side_a": {"account_id": top["claim_a"]["account_id"], "text": top["claim_a"]["text"]},
+                        "side_b": {"account_id": top["claim_b"]["account_id"], "text": top["claim_b"]["text"]},
+                        "p_contradiction": top["p_contradiction"]},
+        })
+
     # pairs the model flagged but a post-NLI check set aside (pipeline/pair_checks.py)
-    set_aside = sorted((dict(p, topic=topic[c["cluster_id"]]) for c in clusters for p in c.get("set_aside_pairs", [])),
+    set_aside = sorted([*(dict(p, topic=topic[c["cluster_id"]]) for c in clusters for p in c.get("set_aside_pairs", [])),
+                        *(dict(p, topic=f"{p['topic_a']} / {p['topic_b']}") for p in cross.get("set_aside_pairs", []))],
                        key=lambda p: -p["p_contradiction"])
 
     corroborated.sort(key=lambda e: -e["n_accounts_stating"])

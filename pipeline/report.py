@@ -61,6 +61,21 @@ def render_markdown(report: dict[str, Any], max_clusters: int = 50) -> str:
         lines.append("")
     if len(flagged) > max_clusters:
         lines.append(f"_{len(flagged) - max_clusters} more flagged clusters are in the JSON report._")
+    cross = report.get("cross_cluster") or {}
+    if cross.get("contradicting_pairs"):
+        lines += ["## Conflicts across clusters", "",
+                  f"Claims from different clusters, compared because they are each other's closest matches "
+                  f"({cross['n_pairs_scored']} such pairs scored).", "",
+                  "| # | Account A | Claim A | Account B | Claim B | Topics | P(contradiction) |",
+                  "|---|---|---|---|---|---|---|"]
+        for k, pair in enumerate(cross["contradicting_pairs"][:20], 1):
+            a, b = pair["claim_a"], pair["claim_b"]
+            lines.append(f"| {k} | {_quote(a['account_id'])} | {_quote(a['text'])} | {_quote(b['account_id'])} | "
+                         f"{_quote(b['text'])} | {_quote(pair['topic_a'])} / {_quote(pair['topic_b'])} | "
+                         f"{pair['p_contradiction']:.3f} |")
+        if len(cross["contradicting_pairs"]) > 20:
+            lines.append(f"_{len(cross['contradicting_pairs']) - 20} more are in the JSON report._")
+        lines.append("")
     lines += ["", "## All clusters", "",
               "| Cluster | Label | Claims | Accounts | Pairs scored | Contradicting | Score | Flagged |",
               "|---|---|---|---|---|---|---|---|"]

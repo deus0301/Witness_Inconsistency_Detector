@@ -64,6 +64,15 @@ disagreement:
   cross_account_only: true         # never compare an account with itself
   top_pairs_in_report: 10
 
+candidates:                        # extra pairs across cluster boundaries (pipeline/disagreement.py)
+  cross_cluster_k: 20              # each claim is also compared with its k most similar claims in
+                                   # other clusters (or unclustered); 0 = clusters only
+  cross_cluster_min_similarity: 0.3   # cosine similarity needed for such a pair
+  cross_cluster_max_share: 0.5     # at most this share of the in-cluster pairs is added ...
+  cross_cluster_min_cap: 200       # ... but never fewer than this many (short pasted inputs)
+                                   # k=20 / 0.3 chosen leave-one-event-out under the 0.5 cost cap
+                                   # (evaluation/recall_eval.py)
+
 checks:                            # post-NLI checks (pipeline/pair_checks.py): set aside flagged
   enabled: true                    # pairs that match a known non-contradiction pattern
   same_quantity: true              # "about 30 mph" / "about 50 km/h"; "about 20" / "around 25 people"

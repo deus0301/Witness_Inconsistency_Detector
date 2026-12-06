@@ -28,7 +28,7 @@ from data.schema import Claim
 from nli_scoring.scorer import BaseScorer, build_scorer
 from pipeline.config import (apply_finetuned, fix_console_encoding, load_config, resolve_path,
                              set_seed)
-from pipeline.disagreement import cluster_pairs, disagreement_stats
+from pipeline.disagreement import cluster_pairs, cross_cluster_pairs, disagreement_stats
 from pipeline.findings import build_findings
 from pipeline.grounding import ground_speaker
 from pipeline.pair_checks import apply_checks, describe, enabled_checks
@@ -48,6 +48,8 @@ class PipelineResult:
     report: dict[str, Any] = field(default_factory=dict)
     raw_probs: np.ndarray | None = None     # the NLI model's own probabilities, before the checks
     set_aside: dict[int, str] = field(default_factory=dict)  # pair index -> check name
+    n_in_cluster: int | None = None         # pairs[:n_in_cluster] are in-cluster; the rest
+                                            # are cross-cluster candidates
 
 
 def accounts_to_claims(accounts: Sequence[dict[str, str]], event: str = "custom",
@@ -178,11 +180,15 @@ def run_pipeline(claims: Sequence[Claim], cfg: dict, embedder=None,
             members, claims, None if all_pairs else dis["max_pairs_per_cluster"],
             dis["cross_account_only"], cfg["seed"] + cid)
     pairs = [p for cid in cluster_ids for p in per_cluster[cid]]
+    n_in_cluster = len(pairs)
+    # cross-cluster candidates: conflicting claims that clustering put apart (appended last)
+    pairs += [] if all_pairs else _cross_cluster(emb, labels, claims, cfg, n_in_cluster)
     if verbose:
         n = len(claims)
         print(f"[pipeline] {name or 'event'}: {n} claims, {len(cluster_ids)} clusters "
               f"({int((labels < 0).sum())} unclustered), {len(pairs)} pairs to score "
-              f"(all-pairs would be {n * (n - 1) // 2})", flush=True)
+              f"({len(pairs) - n_in_cluster} across clusters; all-pairs would be {n * (n - 1) // 2})",
+              flush=True)
     nli_texts = [nli_text(c) for c in claims]
     raw_probs = scorer.score_pairs([(nli_texts[i], nli_texts[j]) for i, j in pairs])
     # post-NLI checks: set aside flagged pairs that match a known non-contradiction pattern
@@ -230,6 +236,25 @@ def run_pipeline(claims: Sequence[Claim], cfg: dict, embedder=None,
         })
     clusters_out.sort(key=lambda c: (-int(c["flagged"]), -c["disagreement_score"], -c["size"]))
 
+    # conflicts found by the cross-cluster pairs (they belong to no single cluster)
+    topic_of = {cid: ", ".join(terms.get(cid, [])) or f"cluster {cid}" for cid in cluster_ids}
+    thr = dis["contradiction_threshold"]
+
+    def _cross_view(k: int, p_c: float) -> dict[str, Any]:
+        i, j = pairs[k]
+        return {"claim_a": _claim_view(claims[i]), "claim_b": _claim_view(claims[j]),
+                "cluster_a": int(labels[i]), "cluster_b": int(labels[j]),
+                "topic_a": topic_of.get(int(labels[i]), "unclustered"),
+                "topic_b": topic_of.get(int(labels[j]), "unclustered"), "p_contradiction": p_c}
+
+    cross_conflicts = sorted((_cross_view(k, float(probs[k, 2])) for k in range(n_in_cluster, len(pairs))
+                              if probs[k, 2] >= thr), key=lambda e: -e["p_contradiction"])
+    cross_set_aside = [dict(_cross_view(k, float(raw_probs[k, 2])), **describe(set_aside[k]))
+                       for k in range(n_in_cluster, len(pairs)) if k in set_aside]
+    cross_cluster = {"n_pairs_scored": len(pairs) - n_in_cluster,
+                     "n_contradicting_pairs": len(cross_conflicts),
+                     "contradicting_pairs": cross_conflicts, "set_aside_pairs": cross_set_aside}
+
     report = {
         "name": name or (claims[0].event if claims else "empty"),
         "disclaimer": ("This report surfaces where accounts disagree. It does not decide "
@@ -245,6 +270,7 @@ def run_pipeline(claims: Sequence[Claim], cfg: dict, embedder=None,
             "nli_max_length": cfg["nli"].get("max_length"),
             "speaker_grounding": any("nli_text" in c.metadata for c in claims),
             "post_nli_checks": checks,
+            "cross_cluster": {k: v for k, v in cfg.get("candidates", {}).items()},
             "seed": cfg["seed"],
         },
         "summary": {
@@ -258,11 +284,31 @@ def run_pipeline(claims: Sequence[Claim], cfg: dict, embedder=None,
             "n_pairs_set_aside": len(set_aside),
             "set_aside_by_check": {name: sum(v == name for v in set_aside.values())
                                    for name in sorted(set(set_aside.values()))},
+            "n_cross_cluster_pairs": len(pairs) - n_in_cluster,
+            "n_cross_cluster_conflicts": len(cross_conflicts),
         },
-        "findings": build_findings(claims, labels, clusters_out, pairs, probs, scorer, cfg),
+        "findings": build_findings(claims, labels, clusters_out, pairs, probs, scorer, cfg,
+                                   cross_cluster=cross_cluster),
         "clusters": clusters_out,
+        "cross_cluster": cross_cluster,
     }
-    return PipelineResult(claims, emb, labels, pairs, probs, report, raw_probs, set_aside)
+    return PipelineResult(claims, emb, labels, pairs, probs, report, raw_probs, set_aside, n_in_cluster)
+
+
+def _cross_cluster(emb: np.ndarray, labels: np.ndarray, claims: Sequence[Claim], cfg: dict,
+                   n_in_cluster: int) -> list[tuple[int, int]]:
+    """Extra pairs across cluster boundaries (config section ``candidates``).
+
+    At most ``cross_cluster_max_share`` x the in-cluster pairs are added, but never fewer than
+    ``cross_cluster_min_cap``, so short pasted inputs are not starved.
+    """
+    c = cfg.get("candidates", {})
+    k = int(c.get("cross_cluster_k", 0) or 0)
+    if k <= 0 or len(claims) < 2:
+        return []
+    cap = max(int(c.get("cross_cluster_max_share", 0.5) * n_in_cluster), int(c.get("cross_cluster_min_cap", 200)))
+    return cross_cluster_pairs(emb, labels, claims, k, float(c.get("cross_cluster_min_similarity", 0.3)),
+                               cap, cfg["disagreement"]["cross_account_only"])
 
 
 def save_report(result: PipelineResult, out_dir: str | Path, name: str) -> tuple[Path, Path]:
